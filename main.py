@@ -129,7 +129,11 @@ def replace_program(source):
 
 
 def start_service():
-    su.StartService(NAME)
+    try: su.StartService(NAME)
+    except pywintypes.error as exc:
+        if exc.winerror==5:
+            raise RuntimeError('Windows 拒绝启动服务（错误 5）。请检查 LocalService 文件权限和系统安全日志。') from exc
+        raise
     su.WaitForServiceStatus(NAME,4,20)
 
 
@@ -157,6 +161,23 @@ def install(c):
             if not (work/'keep').exists(): shutil.rmtree(work,ignore_errors=True)
 
 
+def service_access(path,program):
+    # A same-volume rename retains the staging directory's restrictive ACL.
+    import win32security as sec
+    flags=sec.DACL_SECURITY_INFORMATION
+    acl=sec.GetFileSecurity(str(path),flags).GetSecurityDescriptorDacl()
+    if acl is None:
+        raise RuntimeError('无法确认文件访问权限，请使用 NTFS 系统盘。')
+    rights=0x1200a9 if program else 0x120089  # read + execute / read only
+    sid=sec.ConvertStringSidToSid('S-1-5-19')
+    for i in range(acl.GetAceCount()):
+        header,mask,who=acl.GetAce(i)
+        if header[0]==sec.ACCESS_ALLOWED_ACE_TYPE and who==sid and mask & rights==rights:
+            return
+    acl.AddAccessAllowedAceEx(sec.ACL_REVISION,0,rights,sid)
+    sec.SetNamedSecurityInfo(str(path),sec.SE_FILE_OBJECT,flags,None,None,acl,None)
+
+
 def apply_changes(c,source,work):
     previous=state()
     if previous not in (0,1,4):
@@ -169,6 +190,10 @@ def apply_changes(c,source,work):
         if existing: shutil.copyfile(EXE,work/'old.exe')
     if old is not None: shutil.copyfile(CFG,work/'old.json')
     (work/'new.json').write_text(json.dumps(c),'utf8')
+    for staged in work.iterdir():
+        service_access(staged,staged.suffix=='.exe')
+    if not upgrade:
+        service_access(EXE,True)
     folder=scan_folder(c['folder'])
     folder.mkdir(parents=True,exist_ok=True)
     run('icacls.exe',str(folder),'/grant','*S-1-5-19:(OI)(CI)M')
@@ -255,7 +280,7 @@ def gui():
     from tkinter import filedialog,messagebox
     import ipaddress
     root=tk.Tk()
-    root.title('扫描收件助手  ·  ScanDrop 0.2.4 x64')
+    root.title('扫描收件助手  ·  ScanDrop 0.2.5 x64')
     root.resizable(False,False)
     root.configure(bg='white',padx=28,pady=22)
     root.option_add('*Font','{Microsoft YaHei UI} 10')
@@ -364,6 +389,8 @@ if __name__=='__main__':
             assert '入站连接' in network_report(2,2)
             assert '无法读取' in network_report(None,None)
             diagnostics()
+            from check import check_permissions
+            check_permissions(service_access)
             test(server,digest)
         except Exception:
             import traceback

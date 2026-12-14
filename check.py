@@ -29,3 +29,17 @@ def test(server,digest):
             t.join()
             s.close_all()
     print('PASS')
+
+def check_permissions(grant):
+    import win32security as sec
+    with tempfile.TemporaryDirectory(dir='.') as root:
+        with tempfile.TemporaryDirectory(dir=root) as stage:
+            for name,program,mask in [('app.exe',True,0x1200a9),('settings.json',False,0x120089)]:
+                file=Path(stage)/name
+                file.write_bytes(b'test')
+                grant(file,program)
+                target=file.replace(Path(root)/name)
+                grant(target,program)
+                acl=sec.GetFileSecurity(str(target),sec.DACL_SECURITY_INFORMATION).GetSecurityDescriptorDacl()
+                entries=[acl.GetAce(i) for i in range(acl.GetAceCount())]
+                assert [m for h,m,s in entries if h[0]==0 and sec.ConvertSidToStringSid(s)=='S-1-5-19']==[mask]
