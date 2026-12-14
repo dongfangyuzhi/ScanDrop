@@ -1,0 +1,5 @@
+pyftpdlib==2.2.0
+pyasynchat==1.0.5
+pyasyncore==1.0.5
+pywin32==311
+pyinstaller==6.22.2
