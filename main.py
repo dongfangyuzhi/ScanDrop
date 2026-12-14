@@ -1,3 +1,7 @@
+import tempfile
+
+
+
 import sys, os, socket, secrets, hashlib, re, json, shutil, subprocess, time, threading, ctypes
 from pathlib import Path
 import win32service as svc, win32serviceutil as su, servicemanager, pywintypes
@@ -105,29 +109,106 @@ def scan_folder(value):
         raise ValueError('请选用专门存放扫描件的文件夹，避开系统目录和用户根目录')
     return folder
 
+def fingerprint(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream,'sha256').digest()
+
+
+def replace_program(source):
+    # SCM may report STOPPED before the one-file launcher releases its image.
+    for attempt in range(21):
+        try:
+            os.replace(source,EXE)
+            return
+        except OSError as exc:
+            if not isinstance(exc,PermissionError) and getattr(exc,'winerror',0) not in (5,32,33):
+                raise
+            if attempt==20:
+                raise RuntimeError('等待 10 秒后仍无法替换服务程序。请关闭其他 ScanDrop 窗口，检查安装目录权限或安全软件的拦截记录。') from exc
+            time.sleep(.5)
+
+
+def start_service():
+    su.StartService(NAME)
+    su.WaitForServiceStatus(NAME,4,20)
+
+
+def create_service():
+    manager=svc.OpenSCManager(None,None,svc.SC_MANAGER_CREATE_SERVICE)
+    try:
+        handle=register_service(manager)
+        svc.CloseServiceHandle(handle)
+    finally:
+        svc.CloseServiceHandle(manager)
+
+
 def install(c):
+    BASE.mkdir(exist_ok=True)
+    # Process-wide file lock also covers concurrent elevated management windows.
+    import msvcrt
+    with (BASE/'apply.lock').open('a+b') as lock:
+        lock.seek(0)
+        try: msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError as exc:
+            raise RuntimeError('另一个窗口正在应用配置，请稍后重试。') from exc
+        work=Path(tempfile.mkdtemp(prefix='apply-',dir=BASE))
+        try: apply_changes(c,Path(sys.executable),work)
+        finally:
+            if not (work/'keep').exists(): shutil.rmtree(work,ignore_errors=True)
+
+
+def apply_changes(c,source,work):
+    previous=state()
+    if previous not in (0,1,4):
+        raise RuntimeError('服务正在切换状态，请稍后再试。')
+    old=json.loads(CFG.read_text('utf8')) if CFG.exists() else None
+    existing=EXE.exists()
+    upgrade=not existing or (source!=EXE and fingerprint(source)!=fingerprint(EXE))
+    if upgrade:
+        shutil.copyfile(source,work/'new.exe')
+        if existing: shutil.copyfile(EXE,work/'old.exe')
+    if old is not None: shutil.copyfile(CFG,work/'old.json')
+    (work/'new.json').write_text(json.dumps(c),'utf8')
     folder=scan_folder(c['folder'])
     folder.mkdir(parents=True,exist_ok=True)
     run('icacls.exe',str(folder),'/grant','*S-1-5-19:(OI)(CI)M')
-    BASE.mkdir(exist_ok=True)
-    stop()
-    if Path(sys.executable)!=EXE:
-        shutil.copyfile(sys.executable,BASE/'update.tmp')
-        os.replace(BASE/'update.tmp',EXE)
-    tmp=CFG.with_suffix('.tmp')
-    tmp.write_text(json.dumps(c),'utf8')
-    tmp.replace(CFG)
-    if not state():
-        manager=svc.OpenSCManager(None,None,svc.SC_MANAGER_CREATE_SERVICE)
+    replaced=configured=created=rules=False
+    try:
+        stop()
+        if upgrade:
+            replace_program(work/'new.exe')
+            replaced=True
+        (work/'new.json').replace(CFG)
+        configured=True
+        if not previous:
+            create_service()
+            created=True
+        else: run('sc.exe','config',NAME,'start=','auto')
+        run('sc.exe','failure',NAME,'reset=','86400','actions=','restart/10000/restart/30000/restart/60000')
+        rules=True
+        firewall(c)
+        start_service()
+    except Exception as exc:
         try:
-            handle=register_service(manager)
-            svc.CloseServiceHandle(handle)
-        finally: svc.CloseServiceHandle(manager)
-    else: run('sc.exe','config',NAME,'start=','auto')
-    run('sc.exe','failure',NAME,'reset=','86400','actions=','restart/10000/restart/30000/restart/60000')
-    firewall(c)
-    su.StartService(NAME)
-    su.WaitForServiceStatus(NAME,4,15)
+            if configured: stop()
+            if created: run('sc.exe','delete',NAME)
+            if configured:
+                if old is None: CFG.unlink(missing_ok=True)
+                else: (work/'old.json').replace(CFG)
+            if replaced:
+                if existing: replace_program(work/'old.exe')
+                else: EXE.unlink(missing_ok=True)
+            policy_error=''
+            if rules:
+                try: firewall(old if previous else None)
+                except Exception as err: policy_error=f' 防火墙规则恢复失败，请核对网络设置。{err}'
+            if previous==4 and state()==1: start_service()
+            result=('原服务已恢复运行。' if previous==4 and state()==4 else '未启用新设置。')+policy_error
+        except Exception as restore:
+            (work/'keep').touch()
+            raise RuntimeError(f'{exc}\n恢复未完成，请检查服务状态。{restore}\n恢复文件目录：{work}') from exc
+        raise RuntimeError(f'{exc}\n{result}') from exc
+
 
 def edition():
     import winreg
@@ -174,7 +255,7 @@ def gui():
     from tkinter import filedialog,messagebox
     import ipaddress
     root=tk.Tk()
-    root.title('扫描收件助手  ·  ScanDrop 0.2.3 x64')
+    root.title('扫描收件助手  ·  ScanDrop 0.2.4 x64')
     root.resizable(False,False)
     root.configure(bg='white',padx=28,pady=22)
     root.option_add('*Font','{Microsoft YaHei UI} 10')
